@@ -12,7 +12,8 @@
 - **怎么触发**：
   - Claude Code：靠它自带的 SessionStart 钩子，只在新开会话时播；`/clear`、恢复会话不播。
   - Codex、agy：它们没有启动钩子，靠 `~/.zshrc` 里的同名 shell 函数（见下文），只在终端里交互式启动时播。
-  - tmux 里一律不播（后台 agent 常跑在没人看的 tmux 窗口里）。临时不想播：`CCBOOT_DISABLE=1 codex`。
+  - tmux 里一律不播（后台 agent 常跑在没人看的 tmux 窗口里）。
+- **总开关**：终端里敲 `ccboot off` 全部关掉，`ccboot on` 打开，`ccboot status` 看当前状态；✻ 菜单最上面也有同一个开关（关掉后 ✻ 变灰）。只跳过一次：命令前加 `CCBOOT_DISABLE=1`（`claude`、`codex`、`agy` 都管用）。
 - **菜单栏 ✻ 可调**：
   - 三个工具各自的开屏开关（配置项 `intro` / `codex` / `agy`）。Claude 的开关只管开屏，关掉后仍保留动态背景；Codex / agy 关掉就什么都不显示。
   - 预览三套开屏（各播一次就自己退出）。
@@ -63,6 +64,7 @@ cd claude-code-boot
 把 `~/.claude-boot/assets/`（Claude）或 `~/.claude-boot/themes/codex|agy/` 里的文件换掉：
 - `intro.mp4`：开屏，建议 6–10 秒，横屏；
 - `loop.mp4`：动态背景，首尾要能接上。
+- `music.m4a`（可选）：开屏配乐，从开屏第 0 秒对齐，按它自己的原速播放（不跟播放速度），念欢迎语时自动压低，开屏播完淡出。换了播放速度时，播放器会挪动起播点，让主题 `theme.json` 里 `musicSync`（开屏里的大招时刻，单位秒）始终落在同一拍上。仓库里不带配乐，放了这个文件后，菜单里会多出「开屏音乐」开关（配置项 `music`）。
 
 注意：重新运行 `./install.sh` 会用仓库里的版本覆盖它们，卸载会删掉它们，自己的文件请另存一份。
 

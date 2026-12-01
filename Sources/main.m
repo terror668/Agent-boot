@@ -5,6 +5,8 @@
 // window, hides while another app is frontmost. The first live instance owns a ✻ menu-bar item; settings live in
 // ~/.claude-boot/config.json and every instance applies changes live.
 // `ccboot preview`: same without a pid (Ctrl-C to quit).
+// `ccboot on|off|status`: the master switch (also at the top of the ✻ menu). Off: nothing plays; a Claude session keeps
+// a hidden instance alive only so the ✻ menu can switch it back on. CCBOOT_DISABLE=1 skips one launch.
 // build: clang -fobjc-arc -O2 -framework AppKit -framework AVFoundation -framework QuartzCore -framework CoreMedia -framework CoreText -o ccboot main.m
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -13,30 +15,38 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
+#include <libproc.h>
 
 static NSString *ROOT, *CONFIG;
 static double WELCOME_AT = 8.0;  // seconds into intro.mp4 (Claude: the petal swirl after the slash); themes override it
 // Themes: Claude Code uses ROOT/assets; `--theme codex|agy` uses ROOT/themes/<name>/ (intro.mp4, loop.mp4,
 // welcome_en.m4a, welcome_zh.m4a, theme.json = {"welcomeAt": s, "en": [title, subtitle], "zh": [title, subtitle]}).
+// Optional music.m4a next to intro.mp4 (not shipped; bring your own track): cut so that intro.mp4 t = 0 at 1× is its
+// t = 0, with some tail past the intro. It always plays at its own 1× speed; at another intro speed it is offset so
+// that the intro's big moment (theme.json "musicSync", seconds into intro.mp4) still meets the same beat.
 static NSString *THEME_DIR;
 static NSString *THEME_NAME = @"claude";  // claude | codex | agy
 static BOOL ONCE = NO;                      // --once: play the intro, then quit (menu previews)
+static const float MUSIC_DUCK = 0.5;        // music level under the welcome voice
+static double MUSIC_SYNC = 7.7;             // seconds into intro.mp4 that must stay on the beat (Claude: the slash)
 static NSDictionary *THEME;
 
 @interface Cfg : NSObject
-@property BOOL intro, loop, full, welcome, voice, codexOn, agyOn;
+@property BOOL enabled, intro, loop, full, welcome, voice, music, codexOn, agyOn;
 @property double opacity, volume, speed, introAlpha;
 @property(copy) NSString *lang, *titleEn, *subEn, *titleZh, *subZh;
 @end
 @implementation Cfg
 + (Cfg *)read {
     Cfg *c = [Cfg new];
-    c.intro = YES; c.codexOn = YES; c.agyOn = YES; c.loop = YES; c.full = YES; c.welcome = YES; c.voice = YES; c.speed = 1.0; c.introAlpha = 0.85;
+    c.enabled = YES; c.intro = YES; c.codexOn = YES; c.agyOn = YES; c.loop = YES; c.full = YES; c.welcome = YES; c.voice = YES; c.music = YES; c.speed = 1.0; c.introAlpha = 0.85;
     c.lang = @"en"; c.titleEn = @"Welcome back"; c.subEn = @"What shall we build today?";
     c.titleZh = @"欢迎回来"; c.subZh = @"今天，想做点什么？"; c.opacity = 0.22; c.volume = 0.6;
     NSData *d = [NSData dataWithContentsOfFile:CONFIG];
     NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
     if ([j isKindOfClass:NSDictionary.class]) {
+        if (j[@"enabled"]) c.enabled = [j[@"enabled"] boolValue];
         if (j[@"intro"]) c.intro = [j[@"intro"] boolValue];
         if (j[@"loop"]) c.loop = [j[@"loop"] boolValue];
         if (j[@"codex"]) c.codexOn = [j[@"codex"] boolValue];
@@ -48,6 +58,7 @@ static NSDictionary *THEME;
         if (j[@"speed"]) c.speed = MAX(0.5, MIN(2, [j[@"speed"] doubleValue]));
         if (j[@"welcome"]) c.welcome = [j[@"welcome"] boolValue];
         if (j[@"voice"]) c.voice = [j[@"voice"] boolValue];
+        if (j[@"music"]) c.music = [j[@"music"] boolValue];
         if ([j[@"lang"] isEqual:@"zh"] || [j[@"lang"] isEqual:@"en"]) c.lang = j[@"lang"];
         if ([j[@"welcomeTitle_en"] isKindOfClass:NSString.class]) c.titleEn = j[@"welcomeTitle_en"];
         if ([j[@"welcomeSubtitle_en"] isKindOfClass:NSString.class]) c.subEn = j[@"welcomeSubtitle_en"];
@@ -57,8 +68,8 @@ static NSDictionary *THEME;
     return c;
 }
 - (void)save {
-    NSDictionary *j = @{@"intro": @(self.intro), @"codex": @(self.codexOn), @"agy": @(self.agyOn), @"loop": @(self.loop), @"fullscreen": @(self.full), @"opacity": @(self.opacity), @"introOpacity": @(self.introAlpha), @"volume": @(self.volume),
-                        @"speed": @(self.speed), @"welcome": @(self.welcome), @"voice": @(self.voice), @"lang": self.lang,
+    NSDictionary *j = @{@"enabled": @(self.enabled), @"intro": @(self.intro), @"codex": @(self.codexOn), @"agy": @(self.agyOn), @"loop": @(self.loop), @"fullscreen": @(self.full), @"opacity": @(self.opacity), @"introOpacity": @(self.introAlpha), @"volume": @(self.volume),
+                        @"speed": @(self.speed), @"welcome": @(self.welcome), @"voice": @(self.voice), @"music": @(self.music), @"lang": self.lang,
                         @"welcomeTitle_en": self.titleEn, @"welcomeSubtitle_en": self.subEn, @"welcomeTitle_zh": self.titleZh, @"welcomeSubtitle_zh": self.subZh};
     NSData *d = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
     [d writeToFile:CONFIG atomically:YES];
@@ -161,7 +172,10 @@ static NSScreen *screenFor(NSRect r) {
 @property BOOL inFull;
 @property NSUInteger menuTry;
 @property(strong) CALayer *welcomeLayer;
-@property(strong) AVPlayer *voicePlayer;
+@property(strong) AVPlayer *voicePlayer, *musicPlayer;
+@property(strong) NSTimer *musicFade, *musicWait;
+@property(strong) id musicEndObs;
+@property BOOL skipped;  // the intro was clicked away / failed, so its music fades out instead of ringing on
 @property(strong) id welcomeObs;
 @end
 
@@ -185,7 +199,7 @@ static NSScreen *screenFor(NSRect r) {
     self.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
     SkipView *v = [[SkipView alloc] initWithFrame:NSMakeRect(0, 0, f.size.width, f.size.height)];
     __weak Overlay *me0 = self;
-    v.onClick = ^{ if (me0.inFull && [me0.phase isEqual:@"intro"]) [me0 introEnded]; };
+    v.onClick = ^{ if (me0.inFull && [me0.phase isEqual:@"intro"]) [me0 skipIntro]; };
     v.wantsLayer = YES;
     v.layer.cornerRadius = 10;
     v.layer.masksToBounds = YES;
@@ -201,8 +215,9 @@ static NSScreen *screenFor(NSRect r) {
     [self.window orderFrontRegardless];
     [self setupMenuIfFirst];
     // the 'Claude Code' switch only governs Claude's own intro; Codex / agy are switched off before launch (main)
-    BOOL wantIntro = ONCE || ![THEME_NAME isEqual:@"claude"] || self.cfg.intro;
-    if (wantIntro) [self playIntro]; else if (self.cfg.loop) [self startLoop:0.6]; else [self goIdle];
+    BOOL on = ONCE || self.cfg.enabled;  // master switch off: stay hidden, only for the ✻ menu
+    BOOL wantIntro = on && (ONCE || ![THEME_NAME isEqual:@"claude"] || self.cfg.intro);
+    if (wantIntro) [self playIntro]; else if (on && self.cfg.loop) [self startLoop:0.6]; else [self goIdle];
     [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t) { [self tick]; }];
 }
 
@@ -246,16 +261,79 @@ static NSScreen *screenFor(NSRect r) {
     p.currentItem.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmTimeDomain;  // keep pitch when sped up
     __weak Overlay *me = self;
     [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:p.currentItem queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) { [me introEnded]; }];
-    [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification object:p.currentItem queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) { [me introEnded]; }];
+    [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification object:p.currentItem queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) { [me skipIntro]; }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (p.currentItem.status == AVPlayerItemStatusFailed && [me.phase isEqual:@"intro"]) [me introEnded];  // unreadable file
+        if (p.currentItem.status == AVPlayerItemStatusFailed && [me.phase isEqual:@"intro"]) [me skipIntro];  // unreadable file
     });
+    self.skipped = NO;
+    [self stopMusic:0];
+    NSURL *mu = [self asset:@"music.m4a"];
+    AVPlayer *mp = nil;
+    if (self.cfg.music && self.cfg.volume > 0 && [NSFileManager.defaultManager fileExistsAtPath:mu.path]) {
+        mp = [AVPlayer playerWithURL:mu];
+        mp.volume = self.cfg.volume;
+        self.musicPlayer = mp;
+        self.musicEndObs = [NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:mp.currentItem queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) { if (me.musicPlayer == mp) [me stopMusic:0]; }];
+    }
     [self.welcomeLayer removeFromSuperlayer];
     self.welcomeLayer = nil;
     if (self.cfg.welcome || self.cfg.voice)
         self.welcomeObs = [p addBoundaryTimeObserverForTimes:@[[NSValue valueWithCMTime:CMTimeMakeWithSeconds(WELCOME_AT, 600)]]
                                                        queue:dispatch_get_main_queue() usingBlock:^{ [me showWelcome]; }];
-    [p playImmediatelyAtRate:self.cfg.speed];
+    if (!mp) [p playImmediatelyAtRate:self.cfg.speed];
+    else {
+        // the beat is cut to the picture: start both on the same host-clock instant once both files are ready
+        // (an intro that never gets ready is caught by the 3 s check above and the music is dropped with it)
+        p.automaticallyWaitsToMinimizeStalling = NO;
+        mp.automaticallyWaitsToMinimizeStalling = NO;
+        NSDate *t0 = NSDate.date;
+        self.musicWait = [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) {
+            double waited = [NSDate.date timeIntervalSinceDate:t0];
+            if (![me.phase isEqual:@"intro"] || me.introPlayer != p || p.currentItem.status == AVPlayerItemStatusFailed || waited > 5) {
+                [t invalidate]; if (me.musicWait == t) me.musicWait = nil;
+                if (me.musicPlayer == mp && [me.phase isEqual:@"intro"]) [me stopMusic:0];  // the intro never came up
+                return;
+            }
+            if (me.musicPlayer != mp) {  // music switched off while waiting: the intro goes on alone
+                [t invalidate]; me.musicWait = nil;
+                if (p.rate == 0) [p playImmediatelyAtRate:me.cfg.speed];
+                return;
+            }
+            BOOL late = waited > 1.5;
+            if (mp.currentItem.status == AVPlayerItemStatusFailed || (late && mp.currentItem.status != AVPlayerItemStatusReadyToPlay)) {
+                [t invalidate]; me.musicWait = nil;
+                if (me.musicPlayer == mp) [me stopMusic:0];   // no music this time; the intro goes on alone
+                [p playImmediatelyAtRate:me.cfg.speed];
+                return;
+            }
+            if (p.currentItem.status != AVPlayerItemStatusReadyToPlay || mp.currentItem.status != AVPlayerItemStatusReadyToPlay) {
+                if (late && p.rate == 0) [p playImmediatelyAtRate:me.cfg.speed];  // keep the old behaviour for a slow intro
+                return;
+            }
+            [t invalidate]; me.musicWait = nil;
+            // the music keeps its own 1× speed; at intro speed v, the sync point arrives after sync/v seconds,
+            // so the music starts at sync·(1 − 1/v) (negative: it waits that long before starting, e.g. 7.7 s at 0.5×)
+            double v = me.cfg.speed, lead = 0.08;
+            double pos = MUSIC_SYNC * (1 - 1 / v);
+            if (p.rate == 0) [p setRate:v time:kCMTimeZero atHostTime:CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTimeMakeWithSeconds(lead, 600))];
+            else { lead = 0.02; pos += (CMTimeGetSeconds(p.currentTime) + lead * v) / v; }  // the intro already runs: join it
+            double wait = lead + MAX(0, -pos);
+            pos = MAX(0, pos);
+            // a short swell from wherever it starts (the file's own fade-in only covers a 1× start)
+            AVAssetTrack *tr = nil;
+            for (AVPlayerItemTrack *it in mp.currentItem.tracks)
+                if ([it.assetTrack.mediaType isEqual:AVMediaTypeAudio]) { tr = it.assetTrack; break; }
+            if (tr) {
+                AVMutableAudioMixInputParameters *ip = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:tr];
+                [ip setVolume:0 atTime:kCMTimeZero];
+                [ip setVolumeRampFromStartVolume:0 toEndVolume:1 timeRange:CMTimeRangeMake(CMTimeMakeWithSeconds(pos, 600), CMTimeMakeWithSeconds(0.6, 600))];
+                AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+                mix.inputParameters = @[ip];
+                mp.currentItem.audioMix = mix;
+            }
+            [mp setRate:1 time:CMTimeMakeWithSeconds(pos, 600) atHostTime:CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTimeMakeWithSeconds(wait, 600))];
+        }];
+    }
     if (getenv("CCBOOT_DEBUG")) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             NSLog(@"[ccboot] url=%@ status=%ld itemStatus=%ld err=%@ ready=%d rate=%.2f layer=%@ super=%@ win=%@",
@@ -336,6 +414,7 @@ static NSScreen *screenFor(NSRect r) {
         self.voicePlayer.volume = self.cfg.volume;
         [self.voicePlayer play];
         self.introPlayer.volume = self.cfg.volume * 0.45;  // duck the effects under her line
+        if (!self.musicFade) self.musicPlayer.volume = self.cfg.volume * MUSIC_DUCK;  // tick lifts it again after her line
     }
 }
 
@@ -347,11 +426,62 @@ static NSScreen *screenFor(NSRect r) {
     [CATransaction commit];
 }
 
+/// clicked away or unplayable: like the end of the intro, but its music fades out instead of ringing on
+- (void)skipIntro {
+    if (![self.phase isEqual:@"intro"]) return;
+    self.skipped = YES;
+    [self introEnded];
+}
+
+/// the intro speed changed mid-intro: before the sync point, move the music so that point still meets its beat
+- (void)resyncMusic {
+    AVPlayer *mp = self.musicPlayer, *p = self.introPlayer;
+    if (!mp || self.musicFade || self.musicWait || ![self.phase isEqual:@"intro"]) return;
+    double v = self.cfg.speed, lead = 0.03;
+    double c = CMTimeGetSeconds(p.currentTime) + lead * v;
+    if (!(c < MUSIC_SYNC)) return;  // past it: nothing left to line up
+    double pos = MUSIC_SYNC - (MUSIC_SYNC - c) / v;
+    CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    [mp setRate:1 time:CMTimeMakeWithSeconds(MAX(0, pos), 600) atHostTime:CMTimeAdd(now, CMTimeMakeWithSeconds(lead + MAX(0, -pos), 600))];
+}
+
+/// fade the intro music out over d seconds (d <= 0: stop now)
+- (void)stopMusic:(double)d {
+    [self.musicFade invalidate];
+    self.musicFade = nil;
+    AVPlayer *mp = self.musicPlayer;
+    if (!mp) return;
+    if (d <= 0) {
+        [mp pause];
+        self.musicPlayer = nil;
+        if (self.musicEndObs) { [NSNotificationCenter.defaultCenter removeObserver:self.musicEndObs]; self.musicEndObs = nil; }
+        return;
+    }
+    float v0 = mp.volume;
+    NSDate *t0 = NSDate.date;
+    __weak Overlay *me = self;
+    self.musicFade = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer *t) {
+        double k = [NSDate.date timeIntervalSinceDate:t0] / d;
+        if (k < 1) { mp.volume = v0 * (1 - k); return; }
+        [t invalidate];
+        if (me.musicFade == t) me.musicFade = nil;
+        if (me.musicPlayer == mp) [me stopMusic:0]; else [mp pause];
+    }];
+}
+
 - (void)introEnded {
     if (![self.phase isEqual:@"intro"]) return;
     [self.introPlayer pause];
+    [self stopMusic:(ONCE || self.skipped) ? 0.6 : 2.5];  // a natural end lets it ring out into the background
     if (self.welcomeObs) { [self.introPlayer removeTimeObserver:self.welcomeObs]; self.welcomeObs = nil; }
     if (self.welcomeLayer) [self fade:self.welcomeLayer to:0 dur:0.6 done:^{}];
+    if (!self.cfg.enabled && !ONCE) {  // switched off mid-intro: hush her line and go straight to hidden
+        [self.voicePlayer pause];
+        self.phase = @"fading";
+        __weak Overlay *me = self;
+        [self fade:self.introLayer to:0 dur:0.6 done:^{ me.introLayer.player = nil; me.introPlayer = nil; [me goIdle]; }];
+        return;
+    }
     if (ONCE) {
         self.phase = @"fading";
         [self fade:self.introLayer to:0 dur:0.6 done:^{ [NSApp terminate:nil]; }];
@@ -384,7 +514,7 @@ static NSScreen *screenFor(NSRect r) {
 }
 
 - (void)startLoop:(double)fadeIn {
-    if (!self.cfg.loop) { [self goIdle]; return; }
+    if (!self.cfg.loop || !self.cfg.enabled) { [self goIdle]; return; }
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[self asset:@"loop.mp4"]];
     AVQueuePlayer *q = [AVQueuePlayer new];
     q.muted = YES;
@@ -404,22 +534,29 @@ static NSScreen *screenFor(NSRect r) {
         self.cfgStamp = m;
         Cfg *old = self.cfg;
         self.cfg = [Cfg read];
+        if (!self.cfg.enabled && !ONCE && [self.phase isEqual:@"intro"]) [self skipIntro];  // switched off mid-intro
         if ([self.phase isEqual:@"loop"]) {
-            if (!self.cfg.loop) { __weak Overlay *me = self; [self fade:self.loopLayer to:0 dur:0.5 done:^{ [me goIdle]; }]; self.phase = @"fading"; }
+            if (!self.cfg.loop || !self.cfg.enabled) { __weak Overlay *me = self; [self fade:self.loopLayer to:0 dur:0.5 done:^{ [me goIdle]; }]; self.phase = @"fading"; }
             else if (self.cfg.opacity != old.opacity) self.loopLayer.opacity = self.cfg.opacity;
         } else if ([self.phase isEqual:@"intro"] && self.cfg.introAlpha != old.introAlpha) {
             self.introLayer.opacity = self.cfg.introAlpha;
-        } else if ([self.phase isEqual:@"idle"] && self.cfg.loop) {
-            [self startLoop:0.6];  // switched back on: the background returns in this terminal
         }
-        if (!self.voicePlayer || self.voicePlayer.rate == 0) self.introPlayer.volume = self.cfg.volume;
+        BOOL talking = self.voicePlayer && self.voicePlayer.rate > 0;
+        if (!talking) self.introPlayer.volume = self.cfg.volume;
         self.voicePlayer.volume = self.cfg.volume;
+        if (self.musicPlayer && !self.musicFade && (!self.cfg.music || self.cfg.volume <= 0)) [self stopMusic:0.6];
         if (self.cfg.speed != old.speed) {
             if (self.introPlayer.rate > 0) self.introPlayer.rate = self.cfg.speed;
             if (self.loopPlayer.rate > 0) self.loopPlayer.rate = self.cfg.speed;
+            [self resyncMusic];
         }
         if (self.status) [self rebuildMenu];
     }
+    // switched back on (also after a quick off→on that landed while it was still fading out): the background returns
+    if ([self.phase isEqual:@"idle"] && self.cfg.loop && self.cfg.enabled && !ONCE) [self startLoop:0.6];
+    // music level follows the voice: ducked while she talks, back up after (only during the intro; then it fades out)
+    if (self.musicPlayer && !self.musicFade && [self.phase isEqual:@"intro"])
+        self.musicPlayer.volume = self.cfg.volume * ((self.voicePlayer && self.voicePlayer.rate > 0) ? MUSIC_DUCK : 1);
     if (!self.status && ++self.menuTry % 13 == 0) [self setupMenuIfFirst];  // take over ✻ if its owner has quit
     if (self.inFull) return;  // full-screen intro stays put until it ends or is clicked away
     if ([self.phase isEqual:@"idle"] || [self.phase isEqual:@"fading"]) return;
@@ -460,6 +597,10 @@ static NSScreen *screenFor(NSRect r) {
     NSMenu *m = [NSMenu new];
     [self add:m title:@"AI 开屏动画（Claude Code · Codex · agy）" sel:nil obj:nil on:NO];
     [m addItem:NSMenuItem.separatorItem];
+    [self add:m title:self.cfg.enabled ? @"开屏动画：开（点一下全部关掉）" : @"开屏动画：关（点一下打开）" sel:@selector(toggleEnabled) obj:nil on:self.cfg.enabled];
+    [self add:m title:@"    终端里也能开关：ccboot on / ccboot off" sel:nil obj:nil on:NO];
+    [m addItem:NSMenuItem.separatorItem];
+    self.status.button.appearsDisabled = !self.cfg.enabled;  // a greyed ✻ = switched off
     [self add:m title:@"启动时播开屏" sel:nil obj:nil on:NO];
     [self add:m title:@"    Claude Code（大小姐）" sel:@selector(toggleIntro) obj:nil on:self.cfg.intro];
     [self add:m title:@"    Codex（ChatGPT 老师）" sel:@selector(toggleCodex) obj:nil on:self.cfg.codexOn];
@@ -470,6 +611,11 @@ static NSScreen *screenFor(NSRect r) {
     [self add:m title:@"    中文" sel:@selector(setLang:) obj:@"zh" on:[self.cfg.lang isEqual:@"zh"]];
     [self add:m title:@"欢迎文字" sel:@selector(toggleWelcome) obj:nil on:self.cfg.welcome];
     [self add:m title:@"欢迎语音" sel:@selector(toggleVoice) obj:nil on:self.cfg.voice];
+    BOOL hasMusic = [NSFileManager.defaultManager fileExistsAtPath:[ROOT stringByAppendingPathComponent:@"assets/music.m4a"]];
+    NSString *themes = [ROOT stringByAppendingPathComponent:@"themes"];
+    for (NSString *t in [NSFileManager.defaultManager contentsOfDirectoryAtPath:themes error:nil])
+        hasMusic = hasMusic || [NSFileManager.defaultManager fileExistsAtPath:[NSString stringWithFormat:@"%@/%@/music.m4a", themes, t]];
+    if (hasMusic) [self add:m title:@"开屏音乐" sel:@selector(toggleMusic) obj:nil on:self.cfg.music];
     [self add:m title:@"播完在终端里留动态背景" sel:@selector(toggleLoop) obj:nil on:self.cfg.loop];
     [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"开屏浓度（越低越能看到后面的终端）" sel:nil obj:nil on:NO];
@@ -486,7 +632,8 @@ static NSScreen *screenFor(NSRect r) {
         [self add:m title:(v.doubleValue == 0 ? @"    静音" : [NSString stringWithFormat:@"    %d%%", (int)lround(v.doubleValue * 100)]) sel:@selector(setVolume:) obj:v on:fabs(self.cfg.volume - v.doubleValue) < 0.05];
     [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"预览开屏" sel:nil obj:nil on:NO];
-    for (NSArray *t in @[@[@"claude", @"    Claude Code（大小姐）"], @[@"codex", @"    Codex（ChatGPT 老师）"], @[@"agy", @"    agy（哈基米）"]])
+    for (NSArray *t in @[@[@"claude", @"    Claude Code（大小姐）"], @[@"codex", @"    Codex（ChatGPT 老师）"], @[@"agy", @"    agy（哈基米）"],
+                         @[@"deepseek", @"    DeepSeek（大肥鱼）"]])  // a theme folder shows up here once installed
         if ([t[0] isEqual:@"claude"] || [NSFileManager.defaultManager fileExistsAtPath:[NSString stringWithFormat:@"%@/themes/%@/intro.mp4", ROOT, t[0]]])
             [self add:m title:t[1] sel:@selector(previewTheme:) obj:t[0] on:NO];
     [self add:m title:@"打开设置文件" sel:@selector(openConfig) obj:nil on:NO];
@@ -494,6 +641,7 @@ static NSScreen *screenFor(NSRect r) {
 }
 
 - (void)commit { [self.cfg save]; [self rebuildMenu]; self.cfgStamp = NSDate.distantPast; [self tick]; }
+- (void)toggleEnabled { self.cfg.enabled = !self.cfg.enabled; [self commit]; }
 - (void)toggleIntro { self.cfg.intro = !self.cfg.intro; [self commit]; }
 - (void)toggleCodex { self.cfg.codexOn = !self.cfg.codexOn; [self commit]; }
 - (void)toggleAgy { self.cfg.agyOn = !self.cfg.agyOn; [self commit]; }
@@ -508,6 +656,7 @@ static NSScreen *screenFor(NSRect r) {
 - (void)setIntroAlpha:(NSMenuItem *)s { self.cfg.introAlpha = [s.representedObject doubleValue]; [self commit]; }
 - (void)toggleWelcome { self.cfg.welcome = !self.cfg.welcome; [self commit]; }
 - (void)toggleVoice { self.cfg.voice = !self.cfg.voice; [self commit]; }
+- (void)toggleMusic { self.cfg.music = !self.cfg.music; [self commit]; }
 - (void)setSpeed:(NSMenuItem *)s { self.cfg.speed = [s.representedObject doubleValue]; [self commit]; }
 - (void)toggleFull { self.cfg.full = !self.cfg.full; [self commit]; }
 - (void)toggleLoop { self.cfg.loop = !self.cfg.loop; [self commit]; }
@@ -524,6 +673,38 @@ static NSScreen *screenFor(NSRect r) {
 }
 @end
 
+/// overlays still running an older build of this binary (started before it was replaced) can't hear newer settings
+/// such as the master switch: `ccboot off` closes them (each is only an overlay; the tool it decorates keeps running)
+static int stopStaleInstances(void) {
+    // the installed binary (whichever copy runs `off`), resolved like proc_pidpath reports it
+    char self[PATH_MAX];
+    struct stat st;
+    if (!realpath([ROOT stringByAppendingPathComponent:@"ccboot"].fileSystemRepresentation, self) || stat(self, &st) != 0) return 0;
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    NSMutableData *buf = nil;
+    size_t len = 0;
+    for (int tries = 0; tries < 4; tries++) {  // the process table can grow between sizing and reading
+        if (sysctl(mib, 3, NULL, &len, NULL, 0) != 0 || !len) return 0;
+        buf = [NSMutableData dataWithLength:len + 64 * sizeof(struct kinfo_proc)];
+        len = buf.length;
+        if (sysctl(mib, 3, buf.mutableBytes, &len, NULL, 0) == 0) break;
+        if (errno != ENOMEM || tries == 3) return 0;
+    }
+    double built = st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec / 1e9;
+    struct kinfo_proc *kp = buf.mutableBytes;
+    int n = 0;
+    for (size_t i = 0; i < len / sizeof(struct kinfo_proc); i++) {
+        pid_t p = kp[i].kp_proc.p_pid;
+        if (p == getpid() || kp[i].kp_eproc.e_ucred.cr_uid != getuid()) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if (proc_pidpath(p, path, sizeof path) <= 0 || strcmp(path, self) != 0) continue;
+        double started = kp[i].kp_proc.p_starttime.tv_sec + kp[i].kp_proc.p_starttime.tv_usec / 1e6;
+        if (started >= built) continue;  // current build: it follows the switch itself
+        if (kill(p, SIGTERM) == 0) n++;
+    }
+    return n;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *home = NSProcessInfo.processInfo.environment[@"CCBOOT_HOME"];
@@ -531,6 +712,20 @@ int main(int argc, const char *argv[]) {
         CONFIG = [ROOT stringByAppendingPathComponent:@"config.json"];
         [NSFileManager.defaultManager createDirectoryAtPath:ROOT withIntermediateDirectories:YES attributes:nil error:nil];
         NSString *cmd = argc > 1 ? @(argv[1]) : @"play";
+        if ([cmd isEqual:@"on"] || [cmd isEqual:@"off"] || [cmd isEqual:@"status"]) {  // master switch from the terminal
+            NSData *d = [NSData dataWithContentsOfFile:CONFIG];
+            if (d.length && ![[NSJSONSerialization JSONObjectWithData:d options:0 error:nil] isKindOfClass:NSDictionary.class]) {
+                fprintf(stderr, "ccboot: %s 不是合法的 JSON，先修好它（或删掉恢复默认）再开关\n", CONFIG.fileSystemRepresentation);
+                return 1;  // never overwrite a hand-edited file we can't read
+            }
+            Cfg *c = [Cfg read];
+            if (![cmd isEqual:@"status"]) { c.enabled = [cmd isEqual:@"on"]; [c save]; }
+            if ([cmd isEqual:@"off"]) stopStaleInstances();
+            printf("开屏动画：%s\n", c.enabled ? "开（ccboot off 关掉）" : "关（ccboot on 打开）");
+            return 0;
+        }
+        const char *dis = getenv("CCBOOT_DISABLE");
+        if ([cmd isEqual:@"play"] && dis && *dis) return 0;  // skip this launch (Claude Code, Codex and agy alike)
         pid_t pid = 0;
         BOOL trusted = NO;  // --trusted: the caller (a shell wrapper) already decided this is an interactive session
         THEME_DIR = [ROOT stringByAppendingPathComponent:@"assets"];
@@ -551,13 +746,15 @@ int main(int argc, const char *argv[]) {
         THEME = td ? [NSJSONSerialization JSONObjectWithData:td options:0 error:nil] : nil;
         if (![THEME isKindOfClass:NSDictionary.class]) THEME = nil;
         if ([THEME[@"welcomeAt"] isKindOfClass:NSNumber.class]) WELCOME_AT = [THEME[@"welcomeAt"] doubleValue];
-        if (![cmd isEqual:@"play"] && ![cmd isEqual:@"preview"]) { printf("usage: ccboot play --pid <pid> [--theme claude|codex|agy] [--trusted] | ccboot preview [--theme ...]\n"); return 1; }
+        if ([THEME[@"musicSync"] isKindOfClass:NSNumber.class]) MUSIC_SYNC = [THEME[@"musicSync"] doubleValue];
+        if (![cmd isEqual:@"play"] && ![cmd isEqual:@"preview"]) { printf("usage: ccboot on | off | status | play --pid <pid> [--theme claude|codex|agy] [--trusted] | preview [--theme ...]\n"); return 1; }
         NSURL *fu = [NSURL fileURLWithPath:[ROOT stringByAppendingPathComponent:@"assets/zh.ttf"]];
         if ([NSFileManager.defaultManager fileExistsAtPath:fu.path]) CTFontManagerRegisterFontsForURL((__bridge CFURLRef)fu, kCTFontManagerScopeProcess, NULL);
         if ([cmd isEqual:@"play"] && pid > 0 && !trusted && !interactiveClaude(pid)) return 0;
         if ([cmd isEqual:@"play"]) {  // per-tool switch in the ✻ menu (Claude's own switch only skips the intro, see below)
             Cfg *c = [Cfg read];
             if (([THEME_NAME isEqual:@"codex"] && !c.codexOn) || ([THEME_NAME isEqual:@"agy"] && !c.agyOn)) return 0;
+            if (!c.enabled && ![THEME_NAME isEqual:@"claude"]) return 0;  // Claude's stays hidden for the ✻ menu
         }
         NSApplication *app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyAccessory;

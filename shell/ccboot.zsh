@@ -2,7 +2,8 @@
 # Only an interactive session typed in your own terminal plays: scripts, `codex exec`, `agy -p`, resumes and
 # sub-commands go straight to the real tool, and so do tools started by other programs (they don't read ~/.zshrc)
 # and anything inside tmux (background agents often run there, in windows nobody is looking at).
-# Set CCBOOT_DISABLE=1 to skip the animation for one command or a whole shell.
+# Set CCBOOT_DISABLE=1 to skip the animation for one command or a whole shell; `ccboot off` / `ccboot on` is the
+# master switch for all of them (also at the top of the ✻ menu).
 # NOTE: no leading underscore on the helper — Claude Code's shell snapshot drops `_name` functions, and codex()/agy()
 # must still work there; each wrapper also falls back to the real tool if the helper is missing.
 ccboot_run() {  # <theme> <command> [args…]
@@ -43,4 +44,8 @@ function agy {
       command agy "$@"; return ;;
   esac
   ccboot_run agy agy "$@"
+}
+function ccboot {  # ccboot on | off | status  (master switch), ccboot preview [--theme codex|agy|…]
+  [[ -x $HOME/.claude-boot/ccboot ]] || { print -u2 "ccboot: 没装（~/.claude-boot/ccboot 不存在）"; return 1; }
+  "$HOME/.claude-boot/ccboot" "${@:-status}"
 }
