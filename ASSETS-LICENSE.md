@@ -5,11 +5,11 @@ The MIT license in `LICENSE` covers the code only: `Sources/`, `shell/`, `instal
 Everything else is licensed under **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)**,
 https://creativecommons.org/licenses/by-nc/4.0/ :
 
-- the animations, images and voices: `assets/*.mp4`, `assets/*.m4a`, `themes/*/*.mp4`, `themes/*/*.m4a`, `docs/preview.jpg`
+- the animations, images and voices: `assets/*.mp4`, `assets/*.m4a`, `themes/*/*.mp4`, `themes/*/*.m4a`, `docs/hero.webp`, `docs/terminal.jpg`
 - the documentation and theme texts: `README.md`, `docs/制作方法.md`, `themes/*/theme.json`
 
 Original works by AI演算师, made with AI tools (Google Flow, Volcengine TTS). Personal use and sharing are welcome with credit
-("AI演算师 / claude-code-boot"); no commercial use.
+("AI演算师 / Agent-boot"); no commercial use.
 
 Third-party parts keep their own licenses:
 
